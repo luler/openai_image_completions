@@ -18,17 +18,17 @@ def test_models_requires_auth():
     assert response.json()["error"]["code"] == "missing_api_key"
 
 
-def test_models_lists_provider_models():
+def test_models_lists_providers():
     response = asyncio.run(request("GET", "/v1/models", headers={"Authorization": "Bearer public-token"}))
 
     assert response.status_code == 200
-    assert response.json()["data"][0]["id"] == "providera/image-model-a"
+    assert response.json()["data"][0]["id"] == "providera"
 
 
 def test_chat_completion_routes_generation(monkeypatch):
     captured = {}
 
-    async def fake_call_upstream(provider, mapped, default_timeout):
+    async def fake_call_upstream(client, provider, mapped, default_timeout):
         captured["provider"] = provider
         captured["mapped"] = mapped
         captured["timeout"] = default_timeout
@@ -54,16 +54,40 @@ def test_chat_completion_routes_generation(monkeypatch):
     assert response.json()["choices"][0]["message"]["content"][0]["image_url"]["url"] == "data:image/png;base64,abc123"
 
 
-def test_chat_completion_rejects_unknown_model():
+def test_chat_completion_with_max_pixels(monkeypatch):
+    captured = {}
+
+    async def fake_call_upstream(client, provider, mapped, default_timeout):
+        captured["mapped"] = mapped
+        return {"data": [{"b64_json": "abc123"}]}
+
+    monkeypatch.setattr("app.main.call_upstream", fake_call_upstream)
+
     response = asyncio.run(request(
         "POST",
         "/v1/chat/completions",
         headers={"Authorization": "Bearer public-token"},
         json={
-            "model": "providera/missing-model",
+            "model": "providera/image-model-a:1920",
+            "messages": [{"role": "user", "content": "画一张图，比例16:9"}],
+        },
+    ))
+
+    assert response.status_code == 200
+    assert captured["mapped"].json_body["model"] == "image-model-a"
+    assert captured["mapped"].json_body["size"] == "1920x1080"
+
+
+def test_chat_completion_rejects_unknown_provider():
+    response = asyncio.run(request(
+        "POST",
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer public-token"},
+        json={
+            "model": "unknown/some-model",
             "messages": [{"role": "user", "content": "Generate a blue slide"}],
         },
     ))
 
     assert response.status_code == 400
-    assert response.json()["error"]["code"] == "model_not_found"
+    assert response.json()["error"]["code"] == "unknown_provider"

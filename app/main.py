@@ -7,18 +7,32 @@ FastAPI 应用主入口模块
 - /v1/chat/completions 图像生成（核心功能）
 """
 
+from contextlib import asynccontextmanager
+import json
 from typing import Any
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from .auth import require_auth
-from .config import get_settings, resolve_model
-from .errors import error_body
+from .config import MAX_REQUEST_BODY_BYTES, get_settings, resolve_model
+from .errors import error_body, openai_error
 from .mapper import image_api_to_chat_response, map_chat_to_image_request
 from .upstream import call_upstream
 
-app = FastAPI(title="OpenAI Image Completions Adapter")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """应用生命周期管理：创建和关闭共享的 HTTP 客户端连接池。"""
+    app.state.http_client = httpx.AsyncClient(
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+    )
+    yield
+    await app.state.http_client.aclose()
+
+
+app = FastAPI(title="OpenAI Image Completions Adapter", lifespan=lifespan)
 
 
 @app.exception_handler(HTTPException)
@@ -55,21 +69,19 @@ async def health() -> dict[str, str]:
 @app.get("/v1/models", dependencies=[Depends(require_auth)])
 async def list_models() -> dict[str, Any]:
     """
-    列出所有已配置的可用模型。
+    列出所有已配置的提供商。
 
-    返回格式兼容 OpenAI /v1/models 接口，模型 ID 为 "provider/model" 格式。
+    返回格式兼容 OpenAI /v1/models 接口，模型 ID 为 provider 名称。
     """
     settings = get_settings()
     models = []
-    # 遍历所有提供商及其模型，构建模型列表
     for provider in settings.providers.values():
-        for model in provider.models.values():
-            models.append({
-                "id": f"{provider.name}/{model.name}",
-                "object": "model",
-                "created": 0,
-                "owned_by": provider.name,
-            })
+        models.append({
+            "id": provider.name,
+            "object": "model",
+            "created": 0,
+            "owned_by": provider.name,
+        })
     return {"object": "list", "data": models}
 
 
@@ -79,18 +91,34 @@ async def chat_completions(request: Request) -> dict[str, Any]:
     核心端点：将 Chat Completions 请求转换为图像生成请求。
 
     处理流程：
-    1. 解析请求体，根据 model 字段路由到对应的提供商
-    2. 将 Chat 格式请求映射为图像 API 请求
-    3. 调用上游图像生成服务
-    4. 将图像响应转换回 Chat Completions 格式返回
+    1. 读取并校验请求体大小
+    2. 根据 model 字段路由到对应的提供商
+    3. 将 Chat 格式请求映射为图像 API 请求
+    4. 调用上游图像生成服务
+    5. 将图像响应转换回 Chat Completions 格式返回
     """
+    # 检查请求体大小，防止内存溢出
+    content_length = request.headers.get("content-length")
+    if content_length and int(content_length) > MAX_REQUEST_BODY_BYTES:
+        raise openai_error("Request body too large", status_code=413, code="request_too_large")
+
+    # 限制实际读取的字节数
+    body_bytes = await request.body()
+    if len(body_bytes) > MAX_REQUEST_BODY_BYTES:
+        raise openai_error("Request body too large", status_code=413, code="request_too_large")
+
+    try:
+        body = json.loads(body_bytes)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise openai_error("Invalid JSON body", status_code=400, code="invalid_json") from exc
+
     settings = get_settings()
-    body = await request.json()
-    # 解析 "provider/model" 格式，找到对应的提供商和模型配置
+    # 解析 "provider/model" 或 "provider/model:max_pixels" 格式
     provider, model_config = resolve_model(body.get("model", ""), settings.providers)
     # 将 Chat 格式请求映射为图像 API 请求格式
     mapped = map_chat_to_image_request(body, model_config)
-    # 调用上游图像生成服务
-    upstream_response = await call_upstream(provider, mapped, settings.request_timeout_seconds)
+    # 使用共享连接池调用上游图像生成服务
+    client: httpx.AsyncClient = request.app.state.http_client
+    upstream_response = await call_upstream(client, provider, mapped, settings.request_timeout_seconds)
     # 将上游图像响应转换为 Chat Completions 格式
     return image_api_to_chat_response(upstream_response, body["model"])

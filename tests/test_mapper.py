@@ -82,13 +82,27 @@ def test_provider_model_routing():
         name="providera",
         base_url="https://provider-a.example.com/v1",
         api_key="secret",
-        models={"image-model-a": ModelConfig(name="image-model-a")},
     )
 
     resolved_provider, model_config = resolve_model("providera/image-model-a", {"providera": provider})
 
     assert resolved_provider is provider
     assert model_config.name == "image-model-a"
+    assert model_config.max_pixels is None
+
+
+def test_model_with_max_pixels_suffix():
+    provider = ProviderConfig(
+        name="providera",
+        base_url="https://provider-a.example.com/v1",
+        api_key="secret",
+    )
+
+    resolved_provider, model_config = resolve_model("providera/image-model-a:1920", {"providera": provider})
+
+    assert resolved_provider is provider
+    assert model_config.name == "image-model-a"
+    assert model_config.max_pixels == 1920
 
 
 def test_unknown_provider_raises_openai_error():

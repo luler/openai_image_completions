@@ -6,13 +6,15 @@
 """
 
 import base64
+import json
+import math
 import re
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from .config import ModelConfig
+from .config import MAX_IMAGE_BYTES, MAX_IMAGES, MAX_MESSAGES, ModelConfig
 from .errors import openai_error
 
 # 匹配 data URI 格式的图片（如 data:image/png;base64,xxxxx）
@@ -77,6 +79,10 @@ def extract_chat_payload(request: dict[str, Any]) -> tuple[str, list[InputImage]
     if not isinstance(messages, list):
         raise openai_error("messages must be an array", param="messages")
 
+    # 限制消息数量，防止拼接出巨大 prompt
+    if len(messages) > MAX_MESSAGES:
+        raise openai_error(f"Too many messages (max {MAX_MESSAGES})", param="messages", code="too_many_messages")
+
     text_parts: list[str] = []
     images: list[InputImage] = []
 
@@ -99,6 +105,9 @@ def extract_chat_payload(request: dict[str, Any]) -> tuple[str, list[InputImage]
                     if isinstance(text, str) and text.strip():
                         text_parts.append(text.strip())
                 elif part_type == "image_url":
+                    # 限制图片数量
+                    if len(images) >= MAX_IMAGES:
+                        raise openai_error(f"Too many images (max {MAX_IMAGES})", param="messages", code="too_many_images")
                     # 提取图片 URL 块
                     image_url = part.get("image_url")
                     url = image_url.get("url") if isinstance(image_url, dict) else None
@@ -129,10 +138,16 @@ def parse_image_url(url: str) -> InputImage:
     # 尝试匹配 data URI 格式
     match = DATA_URL_RE.match(url)
     if match:
+        raw_data = match.group("data")
+        # 检查 base64 数据大小（base64 编码后约为原始数据的 4/3 倍）
+        if len(raw_data) > MAX_IMAGE_BYTES * 4 // 3 + 100:
+            raise openai_error("Image data too large", param="messages", code="image_too_large")
         try:
-            data = base64.b64decode(match.group("data"), validate=True)
+            data = base64.b64decode(raw_data, validate=True)
         except ValueError as exc:
             raise openai_error("Invalid base64 image data", param="messages", code="invalid_image") from exc
+        if len(data) > MAX_IMAGE_BYTES:
+            raise openai_error("Image data too large", param="messages", code="image_too_large")
         mime_type = match.group("mime")
         # 从 MIME 类型中提取文件扩展名
         ext = mime_type.split("/", 1)[1].split("+", 1)[0]
@@ -289,24 +304,17 @@ def extract_aspect_ratio(text: str) -> str | None:
 
 def extract_explicit_size(request: dict[str, Any], prompt: str) -> str | None:
     """
-    从请求或 prompt 中提取明确的像素尺寸规格（如 1024x1024、1024*1536）。
+    从 prompt 中提取明确的像素尺寸规格（如 1024x1024、1024*1536）。
 
     当匹配到的两个数值都大于 _SIZE_THRESHOLD 时，视为直接尺寸规格。
 
     Args:
-        request: 原始请求字典
+        request: 原始请求字典（保留参数以便后续扩展）
         prompt: 提示词文本
 
     Returns:
         尺寸字符串（如 "1024x1024"），或 None
     """
-    # 从 extra_body 中检查是否有显式 size 字段（如 "1024x1024"）
-    extra_body = request.get("extra_body")
-    if isinstance(extra_body, dict):
-        size = extra_body.get("size")
-        if isinstance(size, str) and "x" in size.lower():
-            return size
-
     # 从 prompt 中正则提取显式尺寸
     match = ASPECT_RATIO_RE.search(prompt)
     if match:
@@ -369,7 +377,6 @@ def size_from_aspect_ratio(aspect_ratio: str, max_pixels: int) -> str | None:
     if width_ratio <= 0 or height_ratio <= 0:
         return None
 
-    import math
     # 基于最大面积和宽高比计算初始宽度
     max_area = max_pixels * max_pixels
     ratio = width_ratio / height_ratio
@@ -401,7 +408,6 @@ def stringify_form_params(params: dict[str, Any]) -> dict[str, str]:
     result: dict[str, str] = {}
     for key, value in params.items():
         if isinstance(value, (dict, list)):
-            import json
             result[key] = json.dumps(value, ensure_ascii=False)
         elif value is not None:
             result[key] = str(value)
