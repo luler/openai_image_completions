@@ -19,7 +19,7 @@ from .auth import require_auth
 from .config import MAX_REQUEST_BODY_BYTES, get_settings, resolve_model
 from .errors import error_body, openai_error
 from .mapper import image_api_to_chat_response, map_chat_to_image_request
-from .upstream import call_upstream
+from .upstream import call_upstream, convert_response_urls_to_b64
 
 
 @asynccontextmanager
@@ -99,7 +99,7 @@ async def chat_completions(request: Request) -> dict[str, Any]:
     """
     # 检查请求体大小，防止内存溢出
     content_length = request.headers.get("content-length")
-    if content_length and int(content_length) > MAX_REQUEST_BODY_BYTES:
+    if content_length and content_length.isdigit() and int(content_length) > MAX_REQUEST_BODY_BYTES:
         raise openai_error("Request body too large", status_code=413, code="request_too_large")
 
     # 限制实际读取的字节数
@@ -113,12 +113,19 @@ async def chat_completions(request: Request) -> dict[str, Any]:
         raise openai_error("Invalid JSON body", status_code=400, code="invalid_json") from exc
 
     settings = get_settings()
-    # 解析 "provider/model" 或 "provider/model:max_pixels" 格式
+    # 解析 "provider/model[:max_pixels][/options]" 格式
     provider, model_config = resolve_model(body.get("model", ""), settings.providers)
     # 将 Chat 格式请求映射为图像 API 请求格式
     mapped = map_chat_to_image_request(body, model_config)
     # 使用共享连接池调用上游图像生成服务
     client: httpx.AsyncClient = request.app.state.http_client
     upstream_response = await call_upstream(client, provider, mapped, settings.request_timeout_seconds)
+    # 若指定了 b64_json 参数，将上游返回的 URL 图片下载并转换为 base64
+    if model_config.convert_url_to_b64:
+        upstream_response = await convert_response_urls_to_b64(
+            client,
+            upstream_response,
+            provider.timeout or settings.request_timeout_seconds,
+        )
     # 将上游图像响应转换为 Chat Completions 格式
     return image_api_to_chat_response(upstream_response, body["model"])

@@ -20,12 +20,21 @@ MAX_IMAGE_BYTES = 50 * 1024 * 1024          # 单张图片最大 50MB
 MAX_MESSAGES = 100                           # 单次请求最大消息条数
 MAX_IMAGES = 10                              # 单次请求最大图片数
 
+# 支持的模型参数选项（通过 /opt1,opt2 后缀指定，未来可扩展）
+SUPPORTED_MODEL_OPTIONS = frozenset({"b64_json"})
+
 
 @dataclass(frozen=True)
 class ModelConfig:
     """单个模型的配置，从请求中动态解析。"""
     name: str
     max_pixels: int | None = None
+    options: frozenset[str] = frozenset()
+
+    @property
+    def convert_url_to_b64(self) -> bool:
+        """是否将上游返回的图片 URL 下载并转换为 base64 data URI。"""
+        return "b64_json" in self.options
 
 
 @dataclass(frozen=True)
@@ -88,7 +97,9 @@ def _load_providers_from_env() -> dict[str, ProviderConfig]:
     for key in os.environ:
         match = _PROVIDER_ENV_RE.match(key)
         if match:
-            provider_names.append(match.group(1))
+            raw_name = match.group(1)
+            # Windows 下 os.environ 会自动将环境变量名转为大写，统一转为小写以与模型路由保持一致
+            provider_names.append(raw_name.lower() if os.name == "nt" else raw_name)
 
     if not provider_names:
         return {}
@@ -153,13 +164,24 @@ def get_settings() -> Settings:
     )
 
 
+def _has_max_pixels_suffix(value: str) -> bool:
+    """判断字符串末尾是否带有合法的 :max_pixels 数字后缀。"""
+    if ":" not in value:
+        return False
+    name_part, pixels_str = value.rsplit(":", 1)
+    return bool(name_part) and pixels_str.isdigit()
+
+
 def resolve_model(model: str, providers: dict[str, ProviderConfig]) -> tuple[ProviderConfig, ModelConfig]:
     """
-    根据 "provider/model" 或 "provider/model:max_pixels" 格式解析提供商和模型配置。
+    根据 "provider/model[:max_pixels][/opt1,opt2]" 格式解析提供商和模型配置。
 
-    模型名中可以用 :max_pixels 后缀指定最大像素数，例如：
-    - "providera/gpt-image-2" → max_pixels=None
-    - "providera/gpt-image-2:1920" → max_pixels=1920
+    支持：
+    - "providera/gpt-image-2" → max_pixels=None, options=()
+    - "providera/gpt-image-2:1920" → max_pixels=1920, options=()
+    - "providera/gpt-image-2/b64_json" → max_pixels=None, options=("b64_json",)
+    - "providera/gpt-image-2:1920/b64_json" → max_pixels=1920, options=("b64_json",)
+    - "providera/org/model:1920/b64_json" → 兼容上游模型名本身包含 "/" 的情况
 
     Args:
         model: 模型标识符
@@ -169,21 +191,50 @@ def resolve_model(model: str, providers: dict[str, ProviderConfig]) -> tuple[Pro
         tuple: (提供商配置, 模型配置)
 
     Raises:
-        HTTPException: 格式错误或提供商不存在
+        HTTPException: 格式错误、提供商不存在或包含不支持的参数选项
     """
     # 验证格式：必须包含 "/" 分隔符
-    if "/" not in model:
+    if not isinstance(model, str) or "/" not in model:
         raise openai_error("Model must use provider/model format", param="model", code="invalid_model")
 
-    # 按第一个 "/" 分割为 provider 和 model 两部分
-    provider_name, model_part = model.split("/", 1)
-    if not provider_name or not model_part:
+    # 按第一个 "/" 分割为 provider 和剩余部分
+    provider_name, rest = model.split("/", 1)
+    if not provider_name or not rest:
         raise openai_error("Model must use provider/model format", param="model", code="invalid_model")
 
-    # 查找提供商配置
+    # 查找提供商配置（Windows 环境变量大小写不敏感，回退按小写匹配）
     provider = providers.get(provider_name)
+    if not provider and os.name == "nt":
+        provider = providers.get(provider_name.lower())
     if not provider:
         raise openai_error(f"Unknown provider: {provider_name}", param="model", code="unknown_provider")
+
+    # 解析末尾可选的 /opt1,opt2 参数后缀（兼容模型名本身含 "/" 的格式，如 org/model）
+    options: frozenset[str] = frozenset()
+    model_part = rest
+    if "/" in rest:
+        head, tail = rest.rsplit("/", 1)
+        tokens = [token.strip().lower() for token in tail.split(",")]
+        is_option_suffix = (
+            _has_max_pixels_suffix(head)
+            or "," in tail
+            or tail.strip() == ""
+            or any(token in SUPPORTED_MODEL_OPTIONS for token in tokens)
+        )
+        if is_option_suffix:
+            if not head:
+                raise openai_error("Model must use provider/model format", param="model", code="invalid_model")
+            if not tail.strip() or any(not token for token in tokens):
+                raise openai_error("Invalid model options", param="model", code="invalid_model_option")
+            unsupported = [token for token in tokens if token not in SUPPORTED_MODEL_OPTIONS]
+            if unsupported:
+                raise openai_error(
+                    f"Unsupported model option(s): {', '.join(unsupported)}",
+                    param="model",
+                    code="invalid_model_option",
+                )
+            options = frozenset(tokens)
+            model_part = head
 
     # 解析模型名和可选的 :max_pixels 后缀
     max_pixels = None
@@ -191,7 +242,12 @@ def resolve_model(model: str, providers: dict[str, ProviderConfig]) -> tuple[Pro
     if ":" in model_part:
         name_part, pixels_str = model_part.rsplit(":", 1)
         if pixels_str.isdigit():
+            if not name_part:
+                raise openai_error("Model must use provider/model format", param="model", code="invalid_model")
             model_name = name_part
             max_pixels = int(pixels_str)
 
-    return provider, ModelConfig(name=model_name, max_pixels=max_pixels)
+    if not model_name:
+        raise openai_error("Model must use provider/model format", param="model", code="invalid_model")
+
+    return provider, ModelConfig(name=model_name, max_pixels=max_pixels, options=options)

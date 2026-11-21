@@ -31,7 +31,7 @@ PROVIDER_providera_TIMEOUT=30
 
 ## 模型路由
 
-使用 `provider/model` 格式调用模型，可选用 `:max_pixels` 后缀控制最大尺寸：
+使用 `provider/model` 格式调用模型，可选用 `:max_pixels` 后缀控制最大尺寸，以及 `/options` 后缀指定适配参数（多个参数用英文逗号分隔，目前支持 `b64_json`）：
 
 ```json
 {
@@ -42,7 +42,7 @@ PROVIDER_providera_TIMEOUT=30
 }
 ```
 
-带 max_pixels 的示例（单边最大 1920px，16:9 映射为 1920x1080）：
+带 `max_pixels` 的示例（单边最大 1920px，16:9 映射为 1920x1080）：
 
 ```json
 {
@@ -53,6 +53,19 @@ PROVIDER_providera_TIMEOUT=30
 }
 ```
 
+带 `b64_json` 转换参数的示例（将上游返回的 `data[].url` 图片链接自动下载并转换为 `data:image/<mime>;base64,...` 返回）：
+
+```json
+{
+  "model": "providera/gpt-image-2:1920/b64_json",
+  "messages": [
+    {"role": "user", "content": "生成一个蓝色幻灯片背景，比例16:9"}
+  ]
+}
+```
+
+- `provider/model/b64_json` 也可省略 `:max_pixels` 直接使用
+- 若上游已直接返回 `b64_json`，适配器会自动识别实际图片格式（PNG / JPEG / WebP 等）并包装为对应的 `data:image/<mime>;base64,...`
 - 纯文本请求 → `/v1/images/generations`
 - 包含 `image_url` 的请求 → `/v1/images/edits`
 

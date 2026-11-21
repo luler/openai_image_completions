@@ -414,6 +414,64 @@ def stringify_form_params(params: dict[str, Any]) -> dict[str, str]:
     return result
 
 
+# output_format 到标准图片 MIME 类型的映射
+OUTPUT_FORMAT_TO_MIME = {
+    "png": "image/png",
+    "jpeg": "image/jpeg",
+    "jpg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+    "bmp": "image/bmp",
+    "avif": "image/avif",
+}
+
+
+def detect_image_mime_type(data: bytes) -> str | None:
+    """
+    根据图片二进制魔数检测实际 MIME 类型。
+
+    Args:
+        data: 图片原始字节（至少前 12 字节即可）
+
+    Returns:
+        标准 MIME 类型（如 image/png、image/jpeg、image/webp），无法识别返回 None
+    """
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data.startswith(b"BM"):
+        return "image/bmp"
+    if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (b"avif", b"avis"):
+        return "image/avif"
+    return None
+
+
+def detect_mime_type_from_b64(b64_data: str) -> str | None:
+    """仅解码 base64 前缀字节以快速检测图片 MIME 类型。"""
+    sample = b64_data.lstrip()[:24]
+    if len(sample) < 4:
+        return None
+    # 截取 4 的倍数长度用于解码前缀魔数
+    aligned_len = (len(sample) // 4) * 4
+    try:
+        prefix = base64.b64decode(sample[:aligned_len], validate=False)
+    except ValueError:
+        return None
+    return detect_image_mime_type(prefix)
+
+
+def mime_type_from_output_format(output_format: Any) -> str | None:
+    """将上游响应中的 output_format 字段映射为 MIME 类型。"""
+    if not isinstance(output_format, str):
+        return None
+    return OUTPUT_FORMAT_TO_MIME.get(output_format.strip().lower())
+
+
 def image_api_to_chat_response(upstream_response: dict[str, Any], requested_model: str) -> dict[str, Any]:
     """
     将上游图像 API 的响应转换为 OpenAI Chat Completions 兼容的响应格式。
@@ -432,13 +490,15 @@ def image_api_to_chat_response(upstream_response: dict[str, Any], requested_mode
     if not isinstance(data, list) or not data:
         raise openai_error("Upstream image response did not contain data", status_code=502, code="invalid_upstream_response")
 
+    output_format = upstream_response.get("output_format")
+
     # 遍历上游返回的图片数据，转换为 content 内容块
     content: list[dict[str, Any]] = []
     images: list[dict[str, Any]] = []
     for item in data:
         if not isinstance(item, dict):
             continue
-        image_url = image_item_to_url(item)
+        image_url = image_item_to_url(item, output_format=output_format)
         if image_url:
             part = {"type": "image_url", "image_url": {"url": image_url}}
             content.append(part)
@@ -468,14 +528,15 @@ def image_api_to_chat_response(upstream_response: dict[str, Any], requested_mode
     }
 
 
-def image_item_to_url(item: dict[str, Any]) -> str | None:
+def image_item_to_url(item: dict[str, Any], output_format: Any = None) -> str | None:
     """
     从上游响应的单个 data 项中提取图片 URL。
 
-    优先使用 b64_json（转为 data URI），其次使用 url 字段。
+    优先使用 b64_json（转为 data URI，MIME 类型优先按实际图片格式识别），其次使用 url 字段。
 
     Args:
         item: 上游响应 data 数组中的单个元素
+        output_format: 上游响应顶层的 output_format（可选）
 
     Returns:
         图片 URL 字符串（data URI 或 http URL），或 None
@@ -486,8 +547,13 @@ def image_item_to_url(item: dict[str, Any]) -> str | None:
         # 如果已经是完整的 data URI 则直接返回
         if b64_json.startswith("data:image/"):
             return b64_json
-        # 否则包装为 data URI
-        return f"data:image/png;base64,{b64_json}"
+        # 优先根据图片魔数和 output_format 确定 MIME 类型，默认回退为 image/png
+        mime_type = (
+            detect_mime_type_from_b64(b64_json)
+            or mime_type_from_output_format(item.get("output_format") or output_format)
+            or "image/png"
+        )
+        return f"data:{mime_type};base64,{b64_json}"
 
     # 其次使用直接的 URL
     url = item.get("url")

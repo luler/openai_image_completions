@@ -6,9 +6,12 @@ from app.config import ModelConfig, ProviderConfig, resolve_model
 from app.mapper import image_api_to_chat_response, map_chat_to_image_request
 
 
-ONE_PIXEL_PNG = base64.b64encode(
+ONE_PIXEL_PNG_BYTES = (
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
-).decode()
+)
+ONE_PIXEL_PNG = base64.b64encode(ONE_PIXEL_PNG_BYTES).decode()
+MINIMAL_JPEG_B64 = base64.b64encode(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9").decode()
+MINIMAL_WEBP_B64 = base64.b64encode(b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00").decode()
 
 
 def test_text_only_request_maps_to_generations():
@@ -103,6 +106,61 @@ def test_model_with_max_pixels_suffix():
     assert resolved_provider is provider
     assert model_config.name == "image-model-a"
     assert model_config.max_pixels == 1920
+    assert model_config.options == frozenset()
+    assert model_config.convert_url_to_b64 is False
+
+
+@pytest.mark.parametrize(
+    ("raw_model", "expected_name", "expected_max_pixels", "expected_b64"),
+    [
+        ("providera/gpt-image-2/b64_json", "gpt-image-2", None, True),
+        ("providera/gpt-image-2:1920/b64_json", "gpt-image-2", 1920, True),
+        ("providera/gpt-image-2:1920/B64_JSON", "gpt-image-2", 1920, True),
+        ("providera/black-forest-labs/FLUX.1-schnell", "black-forest-labs/FLUX.1-schnell", None, False),
+        ("providera/black-forest-labs/FLUX.1-schnell:1920", "black-forest-labs/FLUX.1-schnell", 1920, False),
+        ("providera/black-forest-labs/FLUX.1-schnell/b64_json", "black-forest-labs/FLUX.1-schnell", None, True),
+        ("providera/black-forest-labs/FLUX.1-schnell:1920/b64_json", "black-forest-labs/FLUX.1-schnell", 1920, True),
+    ],
+)
+def test_model_with_options_and_slashed_names(raw_model, expected_name, expected_max_pixels, expected_b64):
+    provider = ProviderConfig(
+        name="providera",
+        base_url="https://provider-a.example.com/v1",
+        api_key="secret",
+    )
+
+    resolved_provider, model_config = resolve_model(raw_model, {"providera": provider})
+
+    assert resolved_provider is provider
+    assert model_config.name == expected_name
+    assert model_config.max_pixels == expected_max_pixels
+    assert model_config.convert_url_to_b64 is expected_b64
+
+
+@pytest.mark.parametrize(
+    ("raw_model", "expected_code"),
+    [
+        ("providera/gpt-image-2:1920/b64_json,xxx", "invalid_model_option"),
+        ("providera/gpt-image-2/b64_json,xxx", "invalid_model_option"),
+        ("providera/gpt-image-2:1920/xxx", "invalid_model_option"),
+        ("providera/gpt-image-2:1920/", "invalid_model_option"),
+        ("providera/gpt-image-2/b64_json,", "invalid_model_option"),
+        ("providera//b64_json", "invalid_model"),
+        ("providera/:1920/b64_json", "invalid_model"),
+    ],
+)
+def test_model_with_invalid_options_raises_openai_error(raw_model, expected_code):
+    provider = ProviderConfig(
+        name="providera",
+        base_url="https://provider-a.example.com/v1",
+        api_key="secret",
+    )
+
+    with pytest.raises(Exception) as exc_info:
+        resolve_model(raw_model, {"providera": provider})
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["error"]["code"] == expected_code
 
 
 def test_unknown_provider_raises_openai_error():
@@ -126,3 +184,31 @@ def test_upstream_b64_response_maps_to_chat_completion_image_url():
     assert response["model"] == "providera/image-model-a"
     assert image_url.startswith("data:image/png;base64,")
     assert message["images"][0]["image_url"]["url"] == image_url
+
+
+def test_upstream_b64_response_detects_jpeg_and_webp_mime_types():
+    jpeg_resp = image_api_to_chat_response(
+        {"data": [{"b64_json": MINIMAL_JPEG_B64}]},
+        "providera/image-model-a",
+    )
+    webp_resp = image_api_to_chat_response(
+        {"data": [{"b64_json": MINIMAL_WEBP_B64}]},
+        "providera/image-model-a",
+    )
+    output_format_resp = image_api_to_chat_response(
+        {"output_format": "webp", "data": [{"b64_json": "abc123"}]},
+        "providera/image-model-a",
+    )
+
+    assert jpeg_resp["choices"][0]["message"]["content"][0]["image_url"]["url"] == f"data:image/jpeg;base64,{MINIMAL_JPEG_B64}"
+    assert webp_resp["choices"][0]["message"]["content"][0]["image_url"]["url"] == f"data:image/webp;base64,{MINIMAL_WEBP_B64}"
+    assert output_format_resp["choices"][0]["message"]["content"][0]["image_url"]["url"] == "data:image/webp;base64,abc123"
+
+
+def test_upstream_url_response_passes_url_through_without_conversion():
+    response = image_api_to_chat_response(
+        {"data": [{"url": "https://example.com/generated.png"}]},
+        "providera/image-model-a",
+    )
+
+    assert response["choices"][0]["message"]["content"][0]["image_url"]["url"] == "https://example.com/generated.png"

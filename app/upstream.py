@@ -5,13 +5,18 @@
 使用共享的 httpx.AsyncClient 连接池，避免每次请求新建连接。
 """
 
+import asyncio
+import base64
 import io
 
 import httpx
 
 from .config import MAX_IMAGE_BYTES, ProviderConfig
 from .errors import openai_error
-from .mapper import InputImage, MappedRequest
+from .mapper import InputImage, MappedRequest, detect_image_mime_type
+
+# 允许下载后通过魔数识别图片类型的通用二进制 Content-Type
+_GENERIC_BINARY_MIME_TYPES = {"", "application/octet-stream", "binary/octet-stream"}
 
 
 async def call_upstream(client: httpx.AsyncClient, provider: ProviderConfig, mapped: MappedRequest, default_timeout: float) -> dict:
@@ -137,7 +142,7 @@ async def download_image(client: httpx.AsyncClient, url: str, index: int) -> Inp
 
             # 先检查 Content-Length（如果有的话）
             content_length = response.headers.get("content-length")
-            if content_length and int(content_length) > MAX_IMAGE_BYTES:
+            if content_length and content_length.isdigit() and int(content_length) > MAX_IMAGE_BYTES:
                 raise openai_error("Image too large", status_code=400, param="messages", code="image_too_large")
 
             # 流式读取，累计检查大小
@@ -155,6 +160,128 @@ async def download_image(client: httpx.AsyncClient, url: str, index: int) -> Inp
     # 从 MIME 类型中提取文件扩展名
     ext = mime_type.split("/", 1)[1].split("+", 1)[0] or "png"
     return InputImage(data=b"".join(chunks), mime_type=mime_type, filename=f"image-{index}.{ext}")
+
+
+def _normalize_image_mime(mime_type: str) -> str:
+    """规范化图片 MIME 类型（如 image/jpg -> image/jpeg）。"""
+    normalized = mime_type.strip().lower()
+    if normalized == "image/jpg":
+        return "image/jpeg"
+    return normalized
+
+
+async def download_upstream_image(client: httpx.AsyncClient, url: str, timeout: float) -> tuple[bytes, str]:
+    """
+    流式下载上游返回的图片 URL，并识别其实际 MIME 类型。
+
+    Args:
+        client: 共享的 HTTP 客户端实例
+        url: 上游返回的图片 URL（http/https）
+        timeout: 下载超时时间（秒）
+
+    Returns:
+        tuple: (图片原始字节, 规范化后的图片 MIME 类型)
+
+    Raises:
+        HTTPException: 超时返回 504，下载失败/过大/非图片返回 502
+    """
+    try:
+        async with client.stream("GET", url, timeout=timeout, follow_redirects=True) as response:
+            if response.status_code >= 400:
+                raise openai_error(
+                    f"Failed to download upstream image (HTTP {response.status_code})",
+                    status_code=502,
+                    code="upstream_error",
+                )
+
+            header_mime = _normalize_image_mime(response.headers.get("content-type", "").split(";", 1)[0])
+            if not header_mime.startswith("image/") and header_mime not in _GENERIC_BINARY_MIME_TYPES:
+                raise openai_error(
+                    "Upstream image URL did not return an image",
+                    status_code=502,
+                    code="invalid_upstream_response",
+                )
+
+            content_length = response.headers.get("content-length")
+            if content_length and content_length.isdigit() and int(content_length) > MAX_IMAGE_BYTES:
+                raise openai_error("Upstream image too large", status_code=502, code="upstream_error")
+
+            chunks: list[bytes] = []
+            total_size = 0
+            async for chunk in response.aiter_bytes(chunk_size=65536):
+                total_size += len(chunk)
+                if total_size > MAX_IMAGE_BYTES:
+                    raise openai_error("Upstream image too large", status_code=502, code="upstream_error")
+                chunks.append(chunk)
+    except httpx.TimeoutException as exc:
+        raise openai_error("Upstream image download timed out", status_code=504, code="upstream_timeout") from exc
+    except httpx.HTTPError as exc:
+        raise openai_error(f"Failed to download upstream image: {exc}", status_code=502, code="upstream_error") from exc
+
+    data = b"".join(chunks)
+    if not data:
+        raise openai_error("Upstream image URL returned empty content", status_code=502, code="invalid_upstream_response")
+
+    # 优先通过魔数判断真实格式，防止对象存储/CDN 返回错误的 Content-Type 或 octet-stream
+    mime_type = detect_image_mime_type(data)
+    if not mime_type:
+        if header_mime.startswith("image/"):
+            mime_type = header_mime
+        else:
+            raise openai_error(
+                "Upstream image URL did not return a valid image",
+                status_code=502,
+                code="invalid_upstream_response",
+            )
+
+    return data, mime_type
+
+
+async def convert_response_urls_to_b64(client: httpx.AsyncClient, upstream_response: dict, timeout: float) -> dict:
+    """
+    将上游 Images API 响应中所有仅包含 url 的图片项下载并转换为 base64 data URI。
+
+    若响应项已包含 b64_json，则保持原样不重复下载。
+
+    Args:
+        client: 共享的 HTTP 客户端实例
+        upstream_response: 上游 API 返回的原始 JSON 字典
+        timeout: 图片下载超时时间（秒）
+
+    Returns:
+        转换后的响应字典副本
+    """
+    data = upstream_response.get("data")
+    if not isinstance(data, list) or not data:
+        return upstream_response
+
+    async def _convert_item(item):
+        if not isinstance(item, dict):
+            return item
+        b64_json = item.get("b64_json")
+        if isinstance(b64_json, str) and b64_json:
+            return item
+        url = item.get("url")
+        if not isinstance(url, str) or not url:
+            return item
+        if url.startswith("data:image/"):
+            converted = {k: v for k, v in item.items() if k != "url"}
+            converted["b64_json"] = url
+            return converted
+        if not (url.startswith("http://") or url.startswith("https://")):
+            raise openai_error(
+                "Upstream image URL must use http(s) or data: scheme",
+                status_code=502,
+                code="invalid_upstream_response",
+            )
+        image_bytes, mime_type = await download_upstream_image(client, url, timeout)
+        b64_str = base64.b64encode(image_bytes).decode("ascii")
+        converted = {k: v for k, v in item.items() if k != "url"}
+        converted["b64_json"] = f"data:{mime_type};base64,{b64_str}"
+        return converted
+
+    converted_data = await asyncio.gather(*(_convert_item(item) for item in data))
+    return {**upstream_response, "data": list(converted_data)}
 
 
 def upstream_error_message(response: httpx.Response) -> str:
